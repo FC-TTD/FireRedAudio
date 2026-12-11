@@ -43,8 +43,13 @@ class AudioGenerationTests(unittest.TestCase):
         )
 
         dense = FireRedAudioForCausalLM.generate(model, **args)
-        with patch.object(modeling_fireredaudio, "_PREFILL_CHUNK_TOKENS", 4):
+        with (
+            patch.object(modeling_fireredaudio, "_PREFILL_CHUNK_TOKENS", 4),
+            patch.object(backbone.model, "forward", wraps=backbone.model.forward) as forward,
+        ):
             chunked = FireRedAudioForCausalLM.generate(model, **args)
 
         self.assertEqual(tuple(chunked.shape), (1, 4))
+        self.assertEqual([call.kwargs["inputs_embeds"].shape[1] for call in forward.call_args_list[:3]], [4, 4, 1])
+        self.assertEqual(forward.call_args_list[3].kwargs["input_ids"].shape[1], 1)
         torch.testing.assert_close(chunked, dense)

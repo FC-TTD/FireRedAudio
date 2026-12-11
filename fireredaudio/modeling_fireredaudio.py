@@ -97,10 +97,7 @@ class FireRedAudioForCausalLM(PreTrainedModel):
         audio_feature_attention_mask=None,
         **kwargs,
     ):
-        # Step1. token embeddings
-        input_embeds = self.backbone_llm.model.get_input_embeddings()(input_ids)
-
-        # Step2. audio encoder features
+        # Encode the audio before allocating the prompt embeddings.
         audio_encoder_output = self.get_audio_features(
             input_features=audio_features,
             feature_attention_mask=audio_feature_attention_mask,
@@ -113,17 +110,26 @@ class FireRedAudioForCausalLM(PreTrainedModel):
                 f"audio_encoder_output length ({audio_encoder_output.shape[0]}) "
                 f"!= num_placeholders ({num_placeholders})"
             )
+        input_embeds = self.backbone_llm.model.get_input_embeddings()(input_ids)
         input_embeds[audio_placeholder_mask_2d] = audio_encoder_output
         del audio_encoder_output
 
         # Transformers' built-in chunked prefill splits input IDs. Here the
         # prompt already contains audio embeddings, so prefill those directly.
-        generation_config = kwargs.get("generation_config") or self.backbone_llm.generation_config
+        defaults = self.backbone_llm.generation_config
+        generation_config = kwargs.get("generation_config") or defaults
+        use_cache = kwargs.get("use_cache", generation_config.use_cache)
+        if use_cache is None:
+            use_cache = defaults.use_cache
+        num_beams = kwargs.get("num_beams", generation_config.num_beams)
+        if num_beams is None:
+            num_beams = defaults.num_beams
         if (
             input_embeds.shape[1] > _PREFILL_CHUNK_TOKENS
-            and kwargs.get("num_beams", generation_config.num_beams) in (None, 1)
-            and kwargs.get("use_cache", generation_config.use_cache)
+            and num_beams in (None, 1)
+            and use_cache
             and kwargs.get("past_key_values") is None
+            and not audio_placeholder_mask_2d[:, -1].any()
         ):
             cache = None
             # Leave the last prompt token for generate(), which computes the
@@ -137,9 +143,19 @@ class FireRedAudioForCausalLM(PreTrainedModel):
                     past_key_values=cache,
                     use_cache=True,
                 ).past_key_values
-            kwargs["past_key_values"] = cache
+            del input_embeds
+            generated = self.backbone_llm.generate(
+                input_ids=input_ids[:, -1:],
+                attention_mask=attention_mask,
+                past_key_values=cache,
+                **kwargs,
+            )
+            # The ID-based call returns its one input token before the answer.
+            if isinstance(generated, torch.Tensor):
+                return generated[:, 1:]
+            generated.sequences = generated.sequences[:, 1:]
+            return generated
 
-        # Step3. delegate to backbone LLM generate
         return self.backbone_llm.generate(
             inputs_embeds=input_embeds,
             attention_mask=attention_mask,
