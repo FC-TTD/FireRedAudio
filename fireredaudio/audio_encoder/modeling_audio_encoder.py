@@ -13,6 +13,8 @@ from transformers import AutoConfig, AutoModel
 
 from .configuration_audio_encoder import FireRedAudioEncoderConfig
 
+_WINDOWS_PER_SDPA_BATCH = 2
+
 class Adapter(nn.Module):
     def __init__(self, config: FireRedAudioEncoderConfig):
         super().__init__()
@@ -119,6 +121,31 @@ class FireRedAudioEncoder(Qwen2_5OmniPreTrainedModel):
         )
 
         chunk_list = input_features.split(chunk_lengths.tolist(), dim=1)
+        if (
+            self.config._attn_implementation == "flash_attention_2"
+            or len(chunk_list) <= _WINDOWS_PER_SDPA_BATCH
+        ):
+            hidden_states = self._encode_windows(chunk_list, chunk_lengths, **kwargs)
+        else:
+            # The dense mask already forbids attention between windows. Bound its
+            # size by processing groups of independent windows in recording order.
+            hidden_states = torch.cat(
+                [
+                    self._encode_windows(
+                        chunk_list[start : start + _WINDOWS_PER_SDPA_BATCH],
+                        chunk_lengths[start : start + _WINDOWS_PER_SDPA_BATCH],
+                        **kwargs,
+                    )
+                    for start in range(0, len(chunk_list), _WINDOWS_PER_SDPA_BATCH)
+                ],
+                dim=0,
+            )
+
+        # Adapter convolutions span window boundaries within each original audio.
+        hidden_states_list = hidden_states.split(aftercnn_lens.tolist(), dim=0)
+        return torch.cat([self.adapter(states) for states in hidden_states_list], dim=0)
+
+    def _encode_windows(self, chunk_list, chunk_lengths, **kwargs):
         padded_feature, padded_mask, padded_mask_after_cnn = (
             self.padded_and_mask_function(
                 chunk_list, chunk_lengths, padding_value=0, padding_side="right"
@@ -151,15 +178,7 @@ class FireRedAudioEncoder(Qwen2_5OmniPreTrainedModel):
             )
             hidden_states = layer_outputs[0]
 
-        hidden_states_list = list(hidden_states.split(aftercnn_lens.tolist(), dim=0))
-
-        token_audio_list = []
-        for each_audio_states in hidden_states_list:
-            each_audio_states = self.adapter(each_audio_states)
-            token_audio_list.append(each_audio_states)
-
-        token_audio = torch.cat(token_audio_list, dim=0)
-        return token_audio
+        return hidden_states
 
     def padded_and_mask_function(
         self, tensor_list, tensor_len, padding_value=0, padding_side="right"

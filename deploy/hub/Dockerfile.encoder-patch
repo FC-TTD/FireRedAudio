@@ -1,0 +1,7 @@
+# syntax=docker/dockerfile:1
+ARG BASE_IMAGE
+FROM ${BASE_IMAGE}
+ARG SOURCE_REV
+COPY --link fireredaudio/audio_encoder/modeling_audio_encoder.py /app/fireredaudio/audio_encoder/modeling_audio_encoder.py
+COPY --link fireredaudio/modeling_fireredaudio.py /app/fireredaudio/modeling_fireredaudio.py
+LABEL org.opencontainers.image.source="https://github.com/FC-TTD/FireRedAudio" org.opencontainers.image.revision="${SOURCE_REV}"

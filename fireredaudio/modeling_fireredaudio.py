@@ -1,7 +1,8 @@
 import warnings
 
 import torch
-from transformers import GenerationConfig, PreTrainedModel
+from torch.nn.attention.bias import causal_lower_right
+from transformers import AttentionInterface, GenerationConfig, PreTrainedModel
 from transformers.generation.logits_process import LogitsProcessorList
 from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5ForCausalLM
 from transformers.utils import TransformersKwargs
@@ -12,6 +13,31 @@ from .audio_encoder.modeling_audio_encoder import FireRedAudioEncoder
 from .redae.encoder import RedAEAudioEncoderV1
 from .flow.estimator import RedDiT
 from .flow.patch_encoder import RedPatchEncoder
+
+
+_PREFILL_CHUNK_TOKENS = 1024
+_LONG_AUDIO_ATTENTION = "firered_unpadded_cuda_gqa"
+
+
+def _unpadded_cuda_gqa(module, query, key, value, attention_mask, scaling=None, **kwargs):
+    # Cached text chunks follow the prefix, so their causal diagonal is aligned
+    # with the end of the key sequence. PyTorch can apply this bias in its CUDA
+    # kernel without expanding the grouped key/value heads or building a mask.
+    query_length, key_length = query.size(-2), key.size(-2)
+    bias = causal_lower_right(query_length, key_length) if 1 < query_length < key_length else None
+    attended = torch.nn.functional.scaled_dot_product_attention(
+        query,
+        key,
+        value,
+        attn_mask=bias,
+        is_causal=1 < query_length == key_length,
+        scale=scaling,
+        enable_gqa=query.size(1) != key.size(1),
+    )
+    return attended.transpose(1, 2).contiguous(), None
+
+
+AttentionInterface.register(_LONG_AUDIO_ATTENTION, _unpadded_cuda_gqa)
 
 
 class FireRedAudioForCausalLM(PreTrainedModel):
@@ -94,10 +120,7 @@ class FireRedAudioForCausalLM(PreTrainedModel):
         audio_feature_attention_mask=None,
         **kwargs,
     ):
-        # Step1. token embeddings
-        input_embeds = self.backbone_llm.model.get_input_embeddings()(input_ids)
-
-        # Step2. audio encoder features
+        # Encode the audio before allocating the prompt embeddings.
         audio_encoder_output = self.get_audio_features(
             input_features=audio_features,
             feature_attention_mask=audio_feature_attention_mask,
@@ -110,10 +133,61 @@ class FireRedAudioForCausalLM(PreTrainedModel):
                 f"audio_encoder_output length ({audio_encoder_output.shape[0]}) "
                 f"!= num_placeholders ({num_placeholders})"
             )
-        audio_placeholder_mask_2d = audio_placeholder_mask_2d.unsqueeze(-1).expand_as(input_embeds)
-        input_embeds = input_embeds.masked_scatter(audio_placeholder_mask_2d, audio_encoder_output)
+        input_embeds = self.backbone_llm.model.get_input_embeddings()(input_ids)
+        input_embeds[audio_placeholder_mask_2d] = audio_encoder_output
+        del audio_encoder_output
 
-        # Step3. delegate to backbone LLM generate
+        # Transformers' built-in chunked prefill splits input IDs. Here the
+        # prompt already contains audio embeddings, so prefill those directly.
+        defaults = self.backbone_llm.generation_config
+        generation_config = kwargs.get("generation_config") or defaults
+        use_cache = kwargs.get("use_cache", generation_config.use_cache)
+        if use_cache is None:
+            use_cache = defaults.use_cache
+        num_beams = kwargs.get("num_beams", generation_config.num_beams)
+        if num_beams is None:
+            num_beams = defaults.num_beams
+        if (
+            input_embeds.shape[1] > _PREFILL_CHUNK_TOKENS
+            and num_beams in (None, 1)
+            and use_cache
+            and kwargs.get("past_key_values") is None
+            and not audio_placeholder_mask_2d[:, -1].any()
+        ):
+            if attention_mask is None:
+                attention_mask = torch.ones_like(input_ids)
+            backbone = self.backbone_llm
+            attention_backend = backbone.config._attn_implementation
+            if input_embeds.is_cuda and attention_backend == "sdpa" and attention_mask.all():
+                backbone.config._attn_implementation = _LONG_AUDIO_ATTENTION
+            try:
+                cache = None
+                # Leave the last prompt token for generate(), which computes
+                # the first output logits using the populated prefix cache.
+                prefix_length = input_embeds.shape[1] - 1
+                for start in range(0, prefix_length, _PREFILL_CHUNK_TOKENS):
+                    end = min(start + _PREFILL_CHUNK_TOKENS, prefix_length)
+                    cache = backbone.model(
+                        inputs_embeds=input_embeds[:, start:end],
+                        attention_mask=attention_mask[:, :end],
+                        past_key_values=cache,
+                        use_cache=True,
+                    ).past_key_values
+                del input_embeds
+                generated = backbone.generate(
+                    input_ids=input_ids[:, -1:],
+                    attention_mask=attention_mask,
+                    past_key_values=cache,
+                    **kwargs,
+                )
+            finally:
+                backbone.config._attn_implementation = attention_backend
+            # The ID-based call returns its one input token before the answer.
+            if isinstance(generated, torch.Tensor):
+                return generated[:, 1:]
+            generated.sequences = generated.sequences[:, 1:]
+            return generated
+
         return self.backbone_llm.generate(
             inputs_embeds=input_embeds,
             attention_mask=attention_mask,
