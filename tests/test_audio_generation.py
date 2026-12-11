@@ -7,10 +7,26 @@ from transformers import GenerationConfig, Qwen3_5TextConfig
 from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5ForCausalLM
 
 from fireredaudio import modeling_fireredaudio
-from fireredaudio.modeling_fireredaudio import FireRedAudioForCausalLM
+from fireredaudio.modeling_fireredaudio import FireRedAudioForCausalLM, _unpadded_cuda_gqa
 
 
 class AudioGenerationTests(unittest.TestCase):
+    def test_grouped_attention_aligns_causal_mask_to_cached_prefix(self):
+        torch.manual_seed(42)
+        key = torch.randn(1, 2, 7, 8)
+        value = torch.randn_like(key)
+        for query_length in (1, 3, 7):
+            with self.subTest(query_length=query_length):
+                query = torch.randn(1, 4, query_length, 8)
+                positions = torch.arange(7)
+                mask = positions <= positions[-query_length:, None]
+                dense = torch.nn.functional.scaled_dot_product_attention(
+                    query, key.repeat_interleave(2, dim=1), value.repeat_interleave(2, dim=1),
+                    attn_mask=mask,
+                )
+                grouped, _ = _unpadded_cuda_gqa(None, query, key, value, None)
+                torch.testing.assert_close(grouped, dense.transpose(1, 2))
+
     def test_chunked_audio_prefill_preserves_generated_tokens(self):
         torch.manual_seed(42)
         config = Qwen3_5TextConfig(

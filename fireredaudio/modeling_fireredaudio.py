@@ -1,7 +1,8 @@
 import warnings
 
 import torch
-from transformers import GenerationConfig, PreTrainedModel
+from torch.nn.attention.bias import causal_lower_right
+from transformers import AttentionInterface, GenerationConfig, PreTrainedModel
 from transformers.generation.logits_process import LogitsProcessorList
 from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5ForCausalLM
 from transformers.utils import TransformersKwargs
@@ -15,6 +16,28 @@ from .flow.patch_encoder import RedPatchEncoder
 
 
 _PREFILL_CHUNK_TOKENS = 1024
+_LONG_AUDIO_ATTENTION = "firered_unpadded_cuda_gqa"
+
+
+def _unpadded_cuda_gqa(module, query, key, value, attention_mask, scaling=None, **kwargs):
+    # Cached text chunks follow the prefix, so their causal diagonal is aligned
+    # with the end of the key sequence. PyTorch can apply this bias in its CUDA
+    # kernel without expanding the grouped key/value heads or building a mask.
+    query_length, key_length = query.size(-2), key.size(-2)
+    bias = causal_lower_right(query_length, key_length) if 1 < query_length < key_length else None
+    attended = torch.nn.functional.scaled_dot_product_attention(
+        query,
+        key,
+        value,
+        attn_mask=bias,
+        is_causal=1 < query_length == key_length,
+        scale=scaling,
+        enable_gqa=query.size(1) != key.size(1),
+    )
+    return attended.transpose(1, 2).contiguous(), None
+
+
+AttentionInterface.register(_LONG_AUDIO_ATTENTION, _unpadded_cuda_gqa)
 
 
 class FireRedAudioForCausalLM(PreTrainedModel):
@@ -131,25 +154,34 @@ class FireRedAudioForCausalLM(PreTrainedModel):
             and kwargs.get("past_key_values") is None
             and not audio_placeholder_mask_2d[:, -1].any()
         ):
-            cache = None
-            # Leave the last prompt token for generate(), which computes the
-            # first output logits and returns only newly generated token IDs.
-            prefix_length = input_embeds.shape[1] - 1
-            for start in range(0, prefix_length, _PREFILL_CHUNK_TOKENS):
-                end = min(start + _PREFILL_CHUNK_TOKENS, prefix_length)
-                cache = self.backbone_llm.model(
-                    inputs_embeds=input_embeds[:, start:end],
-                    attention_mask=attention_mask[:, :end] if attention_mask is not None else None,
+            if attention_mask is None:
+                attention_mask = torch.ones_like(input_ids)
+            backbone = self.backbone_llm
+            attention_backend = backbone.config._attn_implementation
+            if input_embeds.is_cuda and attention_backend == "sdpa" and attention_mask.all():
+                backbone.config._attn_implementation = _LONG_AUDIO_ATTENTION
+            try:
+                cache = None
+                # Leave the last prompt token for generate(), which computes
+                # the first output logits using the populated prefix cache.
+                prefix_length = input_embeds.shape[1] - 1
+                for start in range(0, prefix_length, _PREFILL_CHUNK_TOKENS):
+                    end = min(start + _PREFILL_CHUNK_TOKENS, prefix_length)
+                    cache = backbone.model(
+                        inputs_embeds=input_embeds[:, start:end],
+                        attention_mask=attention_mask[:, :end],
+                        past_key_values=cache,
+                        use_cache=True,
+                    ).past_key_values
+                del input_embeds
+                generated = backbone.generate(
+                    input_ids=input_ids[:, -1:],
+                    attention_mask=attention_mask,
                     past_key_values=cache,
-                    use_cache=True,
-                ).past_key_values
-            del input_embeds
-            generated = self.backbone_llm.generate(
-                input_ids=input_ids[:, -1:],
-                attention_mask=attention_mask,
-                past_key_values=cache,
-                **kwargs,
-            )
+                    **kwargs,
+                )
+            finally:
+                backbone.config._attn_implementation = attention_backend
             # The ID-based call returns its one input token before the answer.
             if isinstance(generated, torch.Tensor):
                 return generated[:, 1:]
