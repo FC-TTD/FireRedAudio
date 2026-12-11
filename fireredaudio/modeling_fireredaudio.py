@@ -14,6 +14,9 @@ from .flow.estimator import RedDiT
 from .flow.patch_encoder import RedPatchEncoder
 
 
+_PREFILL_CHUNK_TOKENS = 1024
+
+
 class FireRedAudioForCausalLM(PreTrainedModel):
     config_class = FireRedAudioConfig
     supports_gradient_checkpointing = True
@@ -110,8 +113,31 @@ class FireRedAudioForCausalLM(PreTrainedModel):
                 f"audio_encoder_output length ({audio_encoder_output.shape[0]}) "
                 f"!= num_placeholders ({num_placeholders})"
             )
-        audio_placeholder_mask_2d = audio_placeholder_mask_2d.unsqueeze(-1).expand_as(input_embeds)
-        input_embeds = input_embeds.masked_scatter(audio_placeholder_mask_2d, audio_encoder_output)
+        input_embeds[audio_placeholder_mask_2d] = audio_encoder_output
+        del audio_encoder_output
+
+        # Transformers' built-in chunked prefill splits input IDs. Here the
+        # prompt already contains audio embeddings, so prefill those directly.
+        generation_config = kwargs.get("generation_config") or self.backbone_llm.generation_config
+        if (
+            input_embeds.shape[1] > _PREFILL_CHUNK_TOKENS
+            and kwargs.get("num_beams", generation_config.num_beams) in (None, 1)
+            and kwargs.get("use_cache", generation_config.use_cache)
+            and kwargs.get("past_key_values") is None
+        ):
+            cache = None
+            # Leave the last prompt token for generate(), which computes the
+            # first output logits and returns only newly generated token IDs.
+            prefix_length = input_embeds.shape[1] - 1
+            for start in range(0, prefix_length, _PREFILL_CHUNK_TOKENS):
+                end = min(start + _PREFILL_CHUNK_TOKENS, prefix_length)
+                cache = self.backbone_llm.model(
+                    inputs_embeds=input_embeds[:, start:end],
+                    attention_mask=attention_mask[:, :end] if attention_mask is not None else None,
+                    past_key_values=cache,
+                    use_cache=True,
+                ).past_key_values
+            kwargs["past_key_values"] = cache
 
         # Step3. delegate to backbone LLM generate
         return self.backbone_llm.generate(

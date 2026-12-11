@@ -1,0 +1,50 @@
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+import torch
+from transformers import GenerationConfig, Qwen3_5TextConfig
+from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5ForCausalLM
+
+from fireredaudio import modeling_fireredaudio
+from fireredaudio.modeling_fireredaudio import FireRedAudioForCausalLM
+
+
+class AudioGenerationTests(unittest.TestCase):
+    def test_chunked_audio_prefill_preserves_generated_tokens(self):
+        torch.manual_seed(42)
+        config = Qwen3_5TextConfig(
+            vocab_size=32,
+            hidden_size=16,
+            intermediate_size=32,
+            num_hidden_layers=2,
+            num_attention_heads=2,
+            num_key_value_heads=1,
+            head_dim=8,
+            layer_types=["linear_attention", "full_attention"],
+            linear_key_head_dim=4,
+            linear_value_head_dim=4,
+            linear_num_key_heads=2,
+            linear_num_value_heads=2,
+            attn_implementation="sdpa",
+        )
+        backbone = Qwen3_5ForCausalLM(config).eval()
+        audio_embeddings = torch.randn(6, config.hidden_size)
+        model = SimpleNamespace(
+            backbone_llm=backbone,
+            config=SimpleNamespace(audio_special_token_id=3),
+            get_audio_features=lambda **kwargs: audio_embeddings,
+        )
+        input_ids = torch.tensor([[4, 5, 3, 3, 3, 3, 3, 3, 6, 7]])
+        args = dict(
+            input_ids=input_ids,
+            attention_mask=torch.ones_like(input_ids),
+            generation_config=GenerationConfig(do_sample=False, max_new_tokens=4, pad_token_id=0),
+        )
+
+        dense = FireRedAudioForCausalLM.generate(model, **args)
+        with patch.object(modeling_fireredaudio, "_PREFILL_CHUNK_TOKENS", 4):
+            chunked = FireRedAudioForCausalLM.generate(model, **args)
+
+        self.assertEqual(tuple(chunked.shape), (1, 4))
+        torch.testing.assert_close(chunked, dense)
