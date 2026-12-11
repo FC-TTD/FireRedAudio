@@ -80,4 +80,25 @@ worker actor `firered-adopt-e8893a4bf5e1`已部署，`http://firered-audio`真�
   小模型固定输入的分批和原路径生成 token 一致。
 - 长录音在 CUDA 上使用 PyTorch 原生分组查询注意力，保留缓存前缀的因果边界，
   避免将整段键值缓存复制到每个查询头。对照测试覆盖首批、缓存续批以及单 token 解码。
-- 候选尚未上线。完整权重的同长度 GPU 推理、总显存峰值与正式网页回归待验收。
+- 全量权重隔离验收使用缓存中的原始 WAV（54:04.48，625,347,784 字节），单张 RTX 3090
+  处理完整上下文后返回 1,406 字，含冷加载 157.17 秒。PyTorch 峰值分配 22,073 MiB，
+  峰值保留 22,698 MiB。GPU 子进程结束后释放显存。
+
+### 正式切换与读回
+
+- 版本 `firered-longaudio-5dfc468ac094` 已由 Hub 接受并恢复普通准入。部署源码
+  `5dfc468ac0941f015a28549136313d2d0e8b1486` 来自 [PR #1](https://github.com/FC-TTD/FireRedAudio/pull/1)，
+  镜像为 `registry.ttd/fireredaudio/hub@sha256:28e0ce83136010b1bf643f5945c8501e097eef6935c882a69e4bb7b95c32c71f`。
+  Nest 的隔离构建复跑命中缓存，镜像摘要相同。两个程序文件的哈希与隔离 GPU 验收一致。
+- 原固定镜像为 `registry.ttd/ttd-hub/health-firered-audio@sha256:4fcd8d34d77b1523a4bf3c2cf0c82d4d9de054cb54377276b2a1699feff39c81`。
+  只叠加两个模型源码文件。Compose 按 Edge/Worker 原候选位置、BF16 权重、CPU 解码器、
+  SDK、存储和原入口发布。Hub 完成双节点旧 actor 退役和新 actor 安装。
+  原已停用的 Qwen3-VL 仅临时提供 CPU 状态回执，业务准入保持关闭，验收后核实容器已退出。
+  其余服务的准入状态按发布前值恢复。
+- 正式入口的 4096 维嵌入回归通过。原 WAV 复用已有缓存，经 Gradio 网页队列
+  `f1b516c558ee40748e5dea35588904b7` 完整执行，79.47 秒推理、80.01 秒端到端，
+  返回覆盖五个时间区间的 541 字摘要，尾段标至 54:04。验收覆盖完整请求和有效输出，
+  摘要内容及时间点的准确率未人工逐段校对。
+- 正式记录在 Edge 的 `/opt/ttd-hub-v2/model-releases/firered-longaudio-5dfc468ac094/`。
+  回退使用 Hub 受管发布流程和原固定镜像，创建新的 actor 并核对租约、挂载和短样例，
+  原退役 actor 不复用。正式状态 `accepted`，队列复测结束后活动数为 0。
